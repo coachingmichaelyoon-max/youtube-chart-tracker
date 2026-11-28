@@ -1,7 +1,10 @@
 import os
 import re
+import sys
 import time
 import json
+import shutil
+import subprocess
 import requests
 import traceback
 from datetime import datetime
@@ -39,6 +42,21 @@ ACCEPT_LANGUAGE = "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7"
 
 # navigator.webdriver=true 도 자동화 신호라서 지운다.
 WEBDRIVER_HIDE_JS = "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+
+# DISPLAY가 있으면(xvfb-run) 진짜 GUI 크롬으로 띄운다. --headless=new 자체가 남기는
+# 신호(window.outerWidth=0, SwiftShader 렌더러, HeadlessChrome UA)까지 없애기 위해서다.
+CHROME_WINDOW_SIZE = "1920,1080"
+
+# 워크플로가 xvfb-run을 직접 띄우지 않아도 동작하도록, DISPLAY가 없고 러너에 xvfb-run이
+# 있으면 main.py가 자기 자신을 xvfb-run 아래에서 다시 띄운다(아래 relaunch_under_xvfb).
+# 자식 프로세스에 이 플래그를 넘겨 무한 재실행을 막는다.
+XVFB_WRAPPED_ENV = "YT_XVFB_WRAPPED"
+XVFB_SERVER_ARGS = "-screen 0 1920x1080x24"
+
+# charts.youtube.com 세션 워밍업: 차트 URL로 곧바로 들어가면 쿠키가 없는 첫 요청이
+# reCAPTCHA 챌린지로 튕기기 쉬워서, 홈을 한 번 열어 두고 잠깐 기다린 뒤 차트를 돈다.
+YOUTUBE_HOME_URL = "https://charts.youtube.com/"
+YOUTUBE_WARMUP_SECONDS = 3
 
 # 4. 크롤링 대상 URL
 TARGET_URLS = {
@@ -113,11 +131,75 @@ def clean_user_agent(ua):
     return re.sub(r'HeadlessChrome/', 'Chrome/', str(ua))
 
 
+def display_available():
+    """xvfb-run 등으로 DISPLAY가 설정돼 있으면 GUI 크롬을 띄울 수 있다고 본다."""
+    return bool((os.environ.get("DISPLAY") or "").strip())
+
+
+def chrome_proxy():
+    """CHROME_PROXY 환경변수(예: http://host:port). 비어 있으면 None."""
+    return (os.environ.get("CHROME_PROXY") or "").strip() or None
+
+
+def relaunch_under_xvfb(script=None, argv=None):
+    """DISPLAY가 없으면 xvfb-run 아래에서 자기 자신을 다시 띄운다.
+
+    GitHub Actions 러너(ubuntu-24.04)에는 xvfb/xvfb-run이 이미 깔려 있으므로,
+    워크플로를 고칠 수 없는 상황(포크 워크플로 수정 권한 제한 등)에서도
+    같은 효과를 낸다. 이미 DISPLAY가 있거나(xvfb-run이 이미 감싼 경우),
+    xvfb-run이 없거나, 이미 한 번 재실행한 프로세스면 None을 돌려주고
+    이 프로세스가 그대로(필요하면 headless로) 계속 돈다.
+
+    반환: 자식 프로세스로 실행했을 때 그 종료 코드, 실행하지 않았으면 None.
+    """
+    if display_available():
+        return None
+    if os.environ.get(XVFB_WRAPPED_ENV) == "1":
+        return None
+
+    xvfb_run = shutil.which("xvfb-run")
+    # xvfb-run은 xauth 없이는 즉시 exit 3으로 죽는다. 둘 다 있을 때만 시도한다.
+    if not xvfb_run or not shutil.which("xauth"):
+        print("   ℹ️ xvfb-run 없음 → headless 모드로 실행")
+        return None
+
+    # xvfb-run이 실제로 뜨는지 먼저 확인한다(실패하면 headless로 계속 진행).
+    try:
+        probe = subprocess.run([xvfb_run, "-a", "true"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    except Exception as e:
+        print(f"   ⚠️ xvfb-run 실행 확인 실패({e}) → headless 모드로 실행")
+        return None
+    if probe.returncode != 0:
+        print(f"   ⚠️ xvfb-run 확인 실패(exit {probe.returncode}) → headless 모드로 실행")
+        return None
+
+    script = script or os.path.abspath(__file__)
+    cmd = [xvfb_run, "-a", f"--server-args={XVFB_SERVER_ARGS}", sys.executable, script]
+    if argv:
+        cmd.extend(argv)
+    print(f"🖥️ DISPLAY 없음 → xvfb-run으로 GUI 크롬 실행: {' '.join(cmd)}")
+
+    env = dict(os.environ)
+    env[XVFB_WRAPPED_ENV] = "1"
+    try:
+        code = subprocess.call(cmd, env=env)
+    except Exception as e:
+        print(f"   ⚠️ xvfb-run 실행 실패({e}) → headless 모드로 실행")
+        return None
+    print(f"🖥️ xvfb-run 종료 코드: {code}")
+    return code
+
+
 def apply_stealth(driver):
     """드라이버에 스텔스 설정을 적용한다 (UA 정리 + webdriver 플래그 숨김).
 
     적용한 UA 문자열을 돌려주고, UA 오버라이드까지 실패하면 None을 돌려준다.
     (호출한 쪽이 fallback UA로 드라이버를 다시 띄우는 판단을 할 수 있게 한다)
+
+    GUI 크롬(DISPLAY 있음)은 UA에 'HeadlessChrome'이 애초에 없으므로 UA를 CDP로
+    덮어쓰지 않는다. 덮어쓰면 실제 브라우저 버전과 어긋날 여지가 생길 뿐이고,
+    봇 신호로 잡힐 이유도 없다. 'HeadlessChrome'이 남아 있을 때만 기존처럼 치환한다.
     """
     try:
         driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument",
@@ -134,6 +216,10 @@ def apply_stealth(driver):
     if not ua:
         ua = FALLBACK_USER_AGENT
         print("   ⚠️ 브라우저 UA를 읽지 못해 fallback UA를 사용")
+    elif current_ua == ua:
+        # 읽은 UA가 이미 깨끗하다(GUI 크롬). 덮어쓸 이유가 없으니 그대로 쓴다.
+        print(f"   🕶️ UA 유지: {ua}")
+        return ua
 
     try:
         driver.execute_cdp_cmd("Network.setUserAgentOverride",
@@ -147,20 +233,37 @@ def apply_stealth(driver):
 
 
 def chrome_options(user_agent=None):
-    """크롬 실행 옵션. user_agent를 주면 커맨드라인 옵션으로 UA를 고정한다(CDP fallback용)."""
-    options = Options()
+    """크롬 실행 옵션. user_agent를 주면 커맨드라인 옵션으로 UA를 고정한다(CDP fallback용).
 
-    # Github Actions에서는 무조건 headless 켜야 함
-    options.add_argument("--headless=new")
+    DISPLAY가 있으면(xvfb-run) headless를 끄고 진짜 GUI 크롬으로 띄운다.
+    headless 플래그·SwiftShader·0 크기 창 같은 'headless 시그널'을 아예 만들지 않아
+    charts.youtube.com의 reCAPTCHA 챌린지를 피하는 것이 목적이다.
+    """
+    options = Options()
+    headed = display_available()
 
     # 유튜브 봇 탐지 우회 옵션
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
-    options.add_argument("--disable-gpu")
-    options.add_argument("--window-size=1920,1080")
+    options.add_argument(f"--window-size={CHROME_WINDOW_SIZE}")
     options.add_argument("--lang=en-US")
     # 자동화 제어 메시지 제거 (봇 탐지 회피)
     options.add_argument("--disable-blink-features=AutomationControlled")
+
+    if headed:
+        # 진짜 GUI 창. --start-maximized는 창 관리자가 없으면 무시되므로 window-size를 함께 준다.
+        options.add_argument("--start-maximized")
+        options.add_argument("--no-first-run")
+        options.add_argument("--no-default-browser-check")
+    else:
+        # DISPLAY가 없을 때만 headless. --disable-gpu도 headless에서만 의미가 있다.
+        options.add_argument("--headless=new")
+        options.add_argument("--disable-gpu")
+
+    proxy = chrome_proxy()
+    if proxy:
+        # 예: CHROME_PROXY=http://user:pass@host:port (인증 프록시는 Chrome이 자동 처리)
+        options.add_argument(f"--proxy-server={proxy}")
     if user_agent:
         options.add_argument(f"--user-agent={user_agent}")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
@@ -173,7 +276,7 @@ def get_driver():
     # 브라우저 버전과 어긋나 봇 신호가 되고, 반대로 아무것도 하지 않으면 --headless=new의
     # UA에 'HeadlessChrome/...'이 그대로 노출된다. 둘 다 charts.youtube.com의 reCAPTCHA
     # 챌린지를 부르므로, 드라이버를 띄운 뒤 apply_stealth()에서 실제 UA를 읽어
-    # 'HeadlessChrome'만 지우고 CDP로 덮어쓴다.
+    # 'HeadlessChrome'이 있을 때만 지우고 CDP로 덮어쓴다(GUI 크롬이면 그대로 둔다).
     service = Service(ChromeDriverManager().install())
     driver = webdriver.Chrome(service=service, options=chrome_options())
     # chromedriver가 응답 없이 120초씩 매달리는 경우가 있어 페이지 로드에 상한을 둔다.
@@ -393,6 +496,20 @@ def _open_page(driver, url):
     except Exception as e:
         print(f"   ⚠️ 페이지 열기 실패: {e}")
         return False
+
+
+def warm_up_youtube(driver, wait_seconds=YOUTUBE_WARMUP_SECONDS):
+    """charts.youtube.com 홈을 한 번 열어 쿠키·세션을 데운다.
+
+    첫 요청과 거의 동시에 차트 URL로 들어가면 reCAPTCHA 챌린지가 뜨는 경우가 있어,
+    홈에서 잠깐 기다린 뒤 차트를 도는 순서로 바꿨다. 드라이버가 없으면 아무것도 하지 않는다.
+    """
+    if driver is None:
+        return False
+    print(f"🔥 charts.youtube.com 워밍업: {YOUTUBE_HOME_URL} → {wait_seconds}초 대기")
+    opened = _open_page(driver, YOUTUBE_HOME_URL)
+    time.sleep(wait_seconds)
+    return opened
 
 
 def _driver_title(driver):
@@ -652,6 +769,30 @@ def scrape_youtube_chart(chart_name, url, session):
         print(traceback.format_exc())
         return []
 
+def fetch_youtube_charts(session, target_urls=None):
+    """YouTube 차트 전체를 돈다. 차트로 바로 들어가기 전에 홈으로 한 번 워밍업한다.
+
+    반환: 기존 출력 스키마(Date/Chart/Rank/Title/Artist/Video_ID/Views)의 행 목록.
+    """
+    data = []
+    if session.driver is not None:
+        warm_up_youtube(session.driver)
+
+    for name, url in (target_urls if target_urls is not None else TARGET_URLS).items():
+        chart_data = scrape_youtube_chart(name, url, session)
+        # Trending 보정: API 키가 만료(API key expired) 상태라 DOM 조회수를 우선하고,
+        # DOM에서 값을 못 얻은 경우(Views=0)에만 API 값을 보충으로 쓴다.
+        if "Trending" in name:
+            ids = [d["Video_ID"] for d in chart_data if d["Video_ID"]]
+            if ids:
+                api_stats = get_views_from_api(ids)
+                for item in chart_data:
+                    if not item["Views"] and item["Video_ID"] in api_stats:
+                        item["Views"] = api_stats[item["Video_ID"]]
+        data.extend(chart_data)
+    return data
+
+
 # 2. 빌보드 크롤러 (안전장치 강화판 + 날짜는 오늘 날짜로 원상복구)
 def scrape_billboard_official(driver, chart_key, url):
     print(f"🇺🇸 [SafeMode] Scraping {chart_key}...")
@@ -877,6 +1018,10 @@ def scrape_kworb(chart_key, url):
 
 # ================= 메인 실행 =================
 if __name__ == "__main__":
+    _xvfb_code = relaunch_under_xvfb()
+    if _xvfb_code is not None:
+        sys.exit(_xvfb_code)
+
     session = DriverSession(get_driver)
     final_data = [] 
 
@@ -888,18 +1033,7 @@ if __name__ == "__main__":
             session.start()
             
             # YouTube
-            for name, url in TARGET_URLS.items():
-                chart_data = scrape_youtube_chart(name, url, session)
-                # Trending 보정: API 키가 만료(API key expired) 상태라 DOM 조회수를 우선하고,
-                # DOM에서 값을 못 얻은 경우(Views=0)에만 API 값을 보충으로 쓴다.
-                if "Trending" in name:
-                    ids = [d["Video_ID"] for d in chart_data if d["Video_ID"]]
-                    if ids:
-                        api_stats = get_views_from_api(ids)
-                        for item in chart_data:
-                            if not item["Views"] and item["Video_ID"] in api_stats:
-                                item["Views"] = api_stats[item["Video_ID"]]
-                final_data.extend(chart_data)
+            final_data.extend(fetch_youtube_charts(session))
             
             # Billboard (차트 로딩 중 드라이버가 재시작됐을 수 있어 session.driver를 쓴다)
             print("\n>>> Billboard...")

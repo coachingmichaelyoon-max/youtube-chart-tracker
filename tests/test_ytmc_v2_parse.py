@@ -202,6 +202,7 @@ class FakeDriver:
         self.dead = False
         self._title = "YouTube Music Charts"
         self.current_url = "https://charts.youtube.com/..."
+        self.urls = []
         self.scripts = []
         self.loads = 0
         self.quit_called = False
@@ -219,6 +220,7 @@ class FakeDriver:
     def get(self, url):
         self.loads += 1
         self.current_url = url
+        self.urls.append(url)
         if self.loads in self.dead_on_loads:
             self.dead = True
             raise RuntimeError("invalid session id")
@@ -277,6 +279,55 @@ class FastTime:
 
     def sleep(self, seconds):
         self.now += seconds
+
+
+class FakeOptions:
+    """selenium Options 대신 커밋드라인 인수를 모으는 테스트용 객체."""
+
+    def __init__(self):
+        self.arguments = []
+        self.experimental = {}
+
+    def add_argument(self, arg):
+        self.arguments.append(arg)
+
+    def add_experimental_option(self, key, value):
+        self.experimental[key] = value
+
+
+class browser_env:
+    """DISPLAY/CHROME_PROXY/XVFB_WRAPPED를 명시한 환경에서 코드를 돌린다(끝나면 원래대로).
+
+    None을 주면 그 변수를 아예 지운다(테스트 환경의 DISPLAY에 기대지 않도록).
+    """
+
+    KEYS = ("DISPLAY", "CHROME_PROXY", main.XVFB_WRAPPED_ENV)
+
+    def __init__(self, display="", proxy="", wrapped=""):
+        self.values = {"DISPLAY": display, "CHROME_PROXY": proxy, main.XVFB_WRAPPED_ENV: wrapped}
+
+    def __enter__(self):
+        self.saved = {k: os.environ.get(k) for k in self.KEYS}
+        for k, v in self.values.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        return self
+
+    def __exit__(self, *exc):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        return False
+
+
+def build_options(display="", proxy=""):
+    """main.chrome_options()를 가짜 Options로 돌려 커맨드라인 인수를 돌려본다."""
+    with browser_env(display, proxy), mock.patch.object(main, "Options", FakeOptions):
+        return main.chrome_options()
 
 
 class ScrapeYoutubeChartTest(unittest.TestCase):
@@ -459,20 +510,13 @@ class StealthTest(unittest.TestCase):
 class DriverOptionsTest(unittest.TestCase):
     """구형 UA 고정 없이, 실제 UA에서 HeadlessChrome만 지워 CDP로 적용한다."""
 
-    def run_get_driver(self, navigator_ua, cdp_error=None):
+    def run_get_driver(self, navigator_ua, cdp_error=None, display="", proxy=""):
         captured = {"drivers": [], "options": []}
 
-        class FakeOptions:
+        class CapturingOptions(FakeOptions):
             def __init__(self):
-                self.arguments = []
-                self.experimental = {}
+                super().__init__()
                 captured["options"].append(self)
-
-            def add_argument(self, arg):
-                self.arguments.append(arg)
-
-            def add_experimental_option(self, key, value):
-                self.experimental[key] = value
 
         class FakeWebDriver:
             def __init__(self):
@@ -499,13 +543,15 @@ class DriverOptionsTest(unittest.TestCase):
             def quit(self):
                 self.quit_called = True
 
-        with mock.patch.object(main, "Options", FakeOptions), \
+        with browser_env(display, proxy), \
+                mock.patch.object(main, "Options", CapturingOptions), \
                 mock.patch.object(main, "Service", lambda *a, **k: None), \
                 mock.patch.object(main, "ChromeDriverManager",
                                   lambda *a, **k: mock.Mock(install=lambda: "chromedriver")), \
                 mock.patch.object(main.webdriver, "Chrome", lambda service=None, options=None: FakeWebDriver()):
             driver = main.get_driver()
 
+        self.captured_options = captured["options"]
         return driver, captured
 
     def ua_override(self, driver):
@@ -547,6 +593,217 @@ class DriverOptionsTest(unittest.TestCase):
         second_args = captured["options"][1].arguments
         self.assertIn(f"--user-agent={main.FALLBACK_USER_AGENT}", second_args)
         self.assertIs(driver, captured["drivers"][1])
+
+
+class XvfbHeadedTest(unittest.TestCase):
+    """DISPLAY(xvfb)가 있으면 --headless=new 없이 GUI 크롬으로 띄운다."""
+
+    HEADLESS_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "HeadlessChrome/131.0.6778.85 Safari/537.36")
+    HEADED_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                 "Chrome/142.0.7444.175 Safari/537.36")
+
+    def test_headed_options_drop_headless_flags(self):
+        opts = build_options(display=":99")
+        self.assertNotIn("--headless=new", opts.arguments)
+        self.assertNotIn("--disable-gpu", opts.arguments)
+        # 진짜 창 크기를 줘서 window.outerWidth=0 를 피한다.
+        self.assertIn("--window-size=1920,1080", opts.arguments)
+        self.assertIn("--start-maximized", opts.arguments)
+        # 컨테이너/CI에서 필요한 옵션은 그대로 유지한다.
+        self.assertIn("--no-sandbox", opts.arguments)
+        self.assertIn("--disable-dev-shm-usage", opts.arguments)
+
+    def test_headless_options_when_display_missing(self):
+        for display in ("", "   ", None):
+            opts = build_options(display=display)
+            self.assertIn("--headless=new", opts.arguments)
+            self.assertIn("--disable-gpu", opts.arguments)
+            self.assertNotIn("--start-maximized", opts.arguments)
+
+    def test_proxy_option_only_when_configured(self):
+        self.assertFalse([a for a in build_options(display=":99").arguments
+                          if a.startswith("--proxy-server")])
+        opts = build_options(display=":99", proxy="http://127.0.0.1:8080")
+        self.assertIn("--proxy-server=http://127.0.0.1:8080", opts.arguments)
+
+    def test_headed_keeps_clean_ua_without_cdp_override(self):
+        captured = {}
+        driver = _driver_for_ua(self.HEADED_UA, display=":99", captured=captured)
+        # GUI 크롬 UA는 이미 'HeadlessChrome'이 없으므로 덮어쓰지 않는다.
+        self.assertNotIn("Network.setUserAgentOverride", [c for c, _ in driver.cdp])
+        # webdriver 플래그 숨김은 그대로 적용한다.
+        self.assertIn("Page.addScriptToEvaluateOnNewDocument", [c for c, _ in driver.cdp])
+        self.assertNotIn("--headless=new", captured["options"][0].arguments)
+
+    def test_headed_still_cleans_headless_marker(self):
+        driver = _driver_for_ua(self.HEADLESS_UA, display=":99")
+        overrides = [p for c, p in driver.cdp if c == "Network.setUserAgentOverride"]
+        self.assertEqual(len(overrides), 1)
+        self.assertNotIn("HeadlessChrome", overrides[0]["userAgent"])
+
+
+def _driver_for_ua(navigator_ua, display="", captured=None):
+    """get_driver()를 가짜 Options/CDP로 돌려 드라이버와 수집된 옵션을 돌려준다."""
+    captured = captured if captured is not None else {}
+    captured.setdefault("options", [])
+
+    class CapturingOptions(FakeOptions):
+        def __init__(self):
+            super().__init__()
+            captured["options"].append(self)
+
+    class Driver:
+        def __init__(self):
+            self.cdp = []
+
+        def set_page_load_timeout(self, seconds):
+            pass
+
+        def execute_script(self, script, *args):
+            if "navigator.userAgent" in script:
+                return navigator_ua
+            return None
+
+        def execute_cdp_cmd(self, cmd, params):
+            self.cdp.append((cmd, params))
+
+        def quit(self):
+            pass
+
+    with browser_env(display), \
+            mock.patch.object(main, "Options", CapturingOptions), \
+            mock.patch.object(main, "Service", lambda *a, **k: None), \
+            mock.patch.object(main, "ChromeDriverManager",
+                              lambda *a, **k: mock.Mock(install=lambda: "chromedriver")), \
+            mock.patch.object(main.webdriver, "Chrome", lambda service=None, options=None: Driver()):
+        return main.get_driver()
+
+
+class XvfbRelaunchTest(unittest.TestCase):
+    """DISPLAY가 없을 때 main.py가 스스로 xvfb-run 아래로 재실행되는지."""
+
+    def run_relaunch(self, display="", tools=None, probe_code=0, call_code=0, wrapped="",
+                     call_error=None):
+        tools = tools if tools is not None else {
+            "xvfb-run": "/usr/bin/xvfb-run", "xauth": "/usr/bin/xauth"}
+        calls = {"run": [], "call": []}
+
+        def fake_run(cmd, **kwargs):
+            calls["run"].append(cmd)
+            return mock.Mock(returncode=probe_code)
+
+        def fake_call(cmd, env=None, **kwargs):
+            calls["call"].append((cmd, env))
+            if call_error:
+                raise call_error
+            return call_code
+
+        with browser_env(display=display, wrapped=wrapped), \
+                mock.patch.object(main.shutil, "which", lambda name: tools.get(name)), \
+                mock.patch.object(main.subprocess, "run", fake_run), \
+                mock.patch.object(main.subprocess, "call", fake_call):
+            code = main.relaunch_under_xvfb(script="/repo/main.py")
+        return code, calls
+
+    def test_relaunches_under_xvfb_and_returns_child_code(self):
+        code, calls = self.run_relaunch(call_code=3)
+        self.assertEqual(code, 3)
+        self.assertEqual(len(calls["call"]), 1)
+        cmd, env = calls["call"][0]
+        self.assertEqual(cmd[:2], ["/usr/bin/xvfb-run", "-a"])
+        self.assertIn(f"--server-args={main.XVFB_SERVER_ARGS}", cmd)
+        self.assertIn("/repo/main.py", cmd)
+        # 자식 프로세스에 플래그를 넘겨 반복 재실행을 막는다.
+        self.assertEqual(env[main.XVFB_WRAPPED_ENV], "1")
+        # 먼저 xvfb-run이 뜨는지 확인한다.
+        self.assertEqual(calls["run"][0][:2], ["/usr/bin/xvfb-run", "-a"])
+
+    def test_skips_when_display_already_set(self):
+        code, calls = self.run_relaunch(display=":99")
+        self.assertIsNone(code)
+        self.assertEqual(calls["call"], [])
+
+    def test_skips_when_already_wrapped(self):
+        code, calls = self.run_relaunch(wrapped="1")
+        self.assertIsNone(code)
+        self.assertEqual(calls["call"], [])
+
+    def test_skips_when_xvfb_run_missing(self):
+        code, calls = self.run_relaunch(tools={})
+        self.assertIsNone(code)
+        self.assertEqual(calls["call"], [])
+
+    def test_skips_when_xauth_missing(self):
+        # xvfb-run은 xauth가 없으면 exit 3으로 즉시 죽는다.
+        code, calls = self.run_relaunch(tools={"xvfb-run": "/usr/bin/xvfb-run"})
+        self.assertIsNone(code)
+        self.assertEqual(calls["run"], [])
+        self.assertEqual(calls["call"], [])
+
+    def test_skips_when_probe_fails(self):
+        code, calls = self.run_relaunch(probe_code=1)
+        self.assertIsNone(code)
+        self.assertEqual(calls["call"], [])
+
+    def test_headless_when_child_cannot_start(self):
+        code, calls = self.run_relaunch(call_error=OSError("no such file"))
+        self.assertIsNone(code)
+
+
+class WarmUpTest(unittest.TestCase):
+    """차트 URL로 바로 들어가지 않고 charts.youtube.com 홈을 먼저 열어 세션을 데운다."""
+
+    def test_warm_up_opens_home_and_waits(self):
+        driver = FakeDriver(load_fixture("ytmc_v2_topvideos_kr_daily.json")["payload"])
+        fast = FastTime()
+        with mock.patch.object(main, "time", fast):
+            opened = main.warm_up_youtube(driver)
+        self.assertTrue(opened)
+        self.assertEqual(driver.urls, [main.YOUTUBE_HOME_URL])
+        self.assertEqual(fast.now, main.YOUTUBE_WARMUP_SECONDS)
+        self.assertEqual(main.YOUTUBE_HOME_URL, "https://charts.youtube.com/")
+
+    def test_warm_up_is_noop_without_driver(self):
+        with mock.patch.object(main, "time", FastTime()):
+            self.assertFalse(main.warm_up_youtube(None))
+
+    def test_fetch_hits_home_before_first_chart(self):
+        driver = FakeDriver(load_fixture("ytmc_v2_topvideos_kr_daily.json")["payload"])
+        session = FakeSession(driver)
+        chart_url = "https://charts.youtube.com/charts/TopVideos/kr/daily"
+        with mock.patch.object(main, "time", FastTime()):
+            rows = main.fetch_youtube_charts(session, {"KR_Daily_Top_MV": chart_url})
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0]["Views"], 739305)
+        self.assertEqual(driver.urls, [main.YOUTUBE_HOME_URL, chart_url])
+
+    def test_fetch_fills_trending_views_from_api_only_when_empty(self):
+        calls = []
+
+        class RecordingDriver:
+            def get(self, url):
+                calls.append(("get", url))
+
+        session = FakeSession(RecordingDriver())
+
+        def fake_scrape(name, url, sess):
+            calls.append(("scrape", url))
+            return [{"Chart": name, "Video_ID": "vid1", "Views": 0},
+                    {"Chart": name, "Video_ID": "vid2", "Views": 55}]
+
+        with mock.patch.object(main, "time", FastTime()), \
+                mock.patch.object(main, "scrape_youtube_chart", fake_scrape), \
+                mock.patch.object(main, "get_views_from_api", lambda ids: {"vid1": 777, "vid2": 999}):
+            rows = main.fetch_youtube_charts(session, {
+                "KR_Daily_Trending": "https://charts.youtube.com/t",
+                "US_Daily_Top_MV": "https://charts.youtube.com/u",
+            })
+
+        self.assertEqual(calls[0], ("get", main.YOUTUBE_HOME_URL))
+        self.assertEqual([c[0] for c in calls[:3]], ["get", "scrape", "scrape"])
+        # DOM 조회수가 비어 있는 Trending 행만 API 값으로 보충한다.
+        self.assertEqual([r["Views"] for r in rows], [777, 55, 0, 55])
 
 
 if __name__ == "__main__":
